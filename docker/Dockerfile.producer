@@ -1,0 +1,9 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY docker/requirements-producer.txt /app/requirements-producer.txt
+RUN python -m pip install --no-cache-dir -r /app/requirements-producer.txt
+
+ENV PYTHONPATH=/app
+

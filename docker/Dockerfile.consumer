@@ -1,0 +1,9 @@
+FROM mcr.microsoft.com/playwright/python:v1.58.0-jammy
+
+WORKDIR /app
+
+COPY docker/requirements-consumer.txt /app/requirements-consumer.txt
+RUN python -m pip install --no-cache-dir -r /app/requirements-consumer.txt
+
+ENV PYTHONPATH=/app
+

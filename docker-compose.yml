@@ -1,0 +1,133 @@
+services:
+  kafka:
+    image: redpandadata/redpanda:v24.3.9
+    ports:
+      - "19092:9092"
+      - "19644:9644"
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp
+      - "1"
+      - --memory
+      - "1G"
+      - --reserve-memory
+      - "0M"
+      - --node-id
+      - "0"
+      - --kafka-addr
+      - "PLAINTEXT://0.0.0.0:9092"
+      - --advertise-kafka-addr
+      - "PLAINTEXT://kafka:9092"
+      - --pandaproxy-addr
+      - "0.0.0.0:8082"
+      - --advertise-pandaproxy-addr
+      - "localhost:8082"
+      - --rpc-addr
+      - "0.0.0.0:33145"
+      - --advertise-rpc-addr
+      - "kafka:33145"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q healthy"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  topic_init:
+    image: redpandadata/redpanda:v24.3.9
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-lc"]
+    command:
+      - |
+        set -e
+        echo "Waiting for kafka..."
+        until rpk -X brokers=kafka:9092 -X admin.hosts=kafka:9644 cluster health | grep -q healthy; do
+          sleep 1
+        done
+        echo "Creating topics (req, resp) with partitions..."
+        REQ_PARTITIONS="${REQ_PARTITIONS:-12}"
+        RESP_PARTITIONS="${RESP_PARTITIONS:-12}"
+        rpk -X brokers=kafka:9092 -X admin.hosts=kafka:9644 topic create req --partitions "$REQ_PARTITIONS" --replicas 1 || true
+        rpk -X brokers=kafka:9092 -X admin.hosts=kafka:9644 topic create resp --partitions "$RESP_PARTITIONS" --replicas 1 || true
+        echo "Done."
+    environment:
+      - REQ_PARTITIONS=${REQ_PARTITIONS:-12}
+      - RESP_PARTITIONS=${RESP_PARTITIONS:-12}
+
+  consumer:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      topic_init:
+        condition: service_completed_successfully
+    environment:
+      - KAFKA_BROKERS=kafka:9092
+      - INPUT_TOPIC=req
+      - OUTPUT_TOPIC=resp
+      - GROUP_ID=forvo-consumers
+      - ENV_FILE=/app/.env
+      - HEADLESS=1
+    volumes:
+      - ./:/app
+    command: ["python", "-m", "consumer.runner"]
+
+  producer:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      topic_init:
+        condition: service_completed_successfully
+      consumer:
+        condition: service_started
+    environment:
+      - KAFKA_BROKERS=kafka:9092
+      - REQUEST_TOPIC=req
+      - RESPONSE_TOPIC=resp
+      - WINDOW_SIZE=${WINDOW_SIZE:-100}
+      - RESULTS_BUFFER_SIZE=${RESULTS_BUFFER_SIZE:-10}
+      - KAFKA_RESPONSE_GROUP_ID=${KAFKA_RESPONSE_GROUP_ID:-producer-response-consumer}
+      - KAFKA_DRAIN_TIMEOUT_MS=${KAFKA_DRAIN_TIMEOUT_MS:-50}
+      - INPUT_FILE=${INPUT_FILE:-/app/examples/input_items.json}
+      - BACKUP_FILE=/app/.runtime/backup.json
+      - RESULTS_FILE=/app/.runtime/results.json
+      - DONE_FILE=/app/.runtime/done.json
+    volumes:
+      - ./:/app
+    command: ["python", "-m", "producer.runner"]
+
+  cleanup:
+    image: docker:cli
+    depends_on:
+      producer:
+        condition: service_started
+    volumes:
+      - ./:/app
+      - /var/run/docker.sock:/var/run/docker.sock
+    entrypoint: ["/bin/sh", "-lc"]
+    command:
+      - |
+        set -eu
+        mkdir -p /app/.runtime
+        rm -f /app/.runtime/done.json
+        while [ ! -f /app/.runtime/done.json ]; do
+          sleep 2
+        done
+        project="$$(docker inspect "$$HOSTNAME" --format '{{ index .Config.Labels "com.docker.compose.project" }}')"
+        self_id="$$(hostname)"
+        ids="$$(docker ps -aq --filter "label=com.docker.compose.project=$$project")"
+        for id in $$ids; do
+          if [ "$$id" != "$$self_id" ]; then
+            docker rm -f "$$id" >/dev/null 2>&1 || true
+          fi
+        done
+        docker rm -f "$$self_id" >/dev/null 2>&1 || true
+
